@@ -33,7 +33,8 @@ def test_end_to_end_scverse_workflow(tmp_path: Path) -> None:
     counts = rng.poisson(rates).astype(np.int32)
 
     csr = sp.csr_matrix(counts, dtype=np.float32)
-    mat = sscm.SSCMMatrix(csr, dtype=np.float32)
+    raw_mat = sscm.SSCMMatrix(csr)
+    mat = raw_mat.astype(np.float32)
 
     obs = pd.DataFrame(
         {"cluster": pd.Categorical(["c0"] * 40 + ["c1"] * 40 + ["c2"] * 40)},
@@ -41,8 +42,8 @@ def test_end_to_end_scverse_workflow(tmp_path: Path) -> None:
     )
     var = pd.DataFrame(index=[f"gene_{j}" for j in range(64)])
 
-    adata = ad.AnnData(X=mat, obs=obs.copy(), var=var.copy(), layers={"counts": mat.astype(np.int32)})
-    adata_ref = ad.AnnData(X=csr.copy(), obs=obs.copy(), var=var.copy(), layers={"counts": csr.astype(np.int32)})
+    adata = ad.AnnData(X=mat, obs=obs.copy(), var=var.copy(), layers={"counts": raw_mat})
+    adata_ref = ad.AnnData(X=csr.copy(), obs=obs.copy(), var=var.copy(), layers={"counts": csr.astype(np.uint32)})
 
     # fast-array-utils stats
     m_sscm, v_sscm = fau.stats.mean_var(adata.X, axis=0, correction=1)

@@ -47,8 +47,25 @@ _DIST_NAMES: dict[str, str] = {
 
 _REGISTERED: set[str] = set()
 _WARNED_VERSIONS: set[tuple[str, str]] = set()
+_WARNED_HOOKS: set[str] = set()
+_HOOK_FAILURES: dict[str, str] = {}
 _OWNED_HOOKS: weakref.WeakSet[Any] = weakref.WeakSet()
 _VER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)")
+
+
+def _warn_hook_failure(hook_name: str, exc: BaseException) -> None:
+    """Emit a one-time `RuntimeWarning` when an optional internal upstream sub-hook fails to bind."""
+    detail = f"{type(exc).__name__}: {exc}"
+    _HOOK_FAILURES[hook_name] = detail
+    if hook_name in _WARNED_HOOKS:
+        return
+    _WARNED_HOOKS.add(hook_name)
+    warnings.warn(
+        f"sscm-scverse failed to bind sub-hook {hook_name!r} ({detail}); "
+        "operations relying on this hook may fall back to dense or CSR materialization.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
 
 
 def _chunk_bytes(default: int) -> int:
@@ -477,6 +494,7 @@ def register_anndata() -> bool:
                 "_XDataType",
                 "_ArrayDataStructureTypes",
                 "XDataType",
+                "XDataArray",
                 "ArrayDataStructureTypes",
                 "InMemoryArrayOrScalarType",
                 "InMemoryArray",
@@ -488,7 +506,8 @@ def register_anndata() -> bool:
                 if cur_t is not None:
                     val_t = getattr(cur_t, "__value__", cur_t)
                     if "SSCMMatrix" not in str(val_t):
-                        setattr(_ad_typing, attr_name, val_t | SSCMMatrix)
+                        with suppress(TypeError):
+                            setattr(_ad_typing, attr_name, val_t | SSCMMatrix)
             orig_in_mem = getattr(_ad_typing, "_is_in_memory", None)
             if orig_in_mem is not None and not getattr(orig_in_mem, "_sscm_wrapped", False):
 
@@ -498,8 +517,8 @@ def register_anndata() -> bool:
                 _is_in_memory_sscm._sscm_wrapped = True  # type: ignore[attr-defined]
                 _mark_owned(_is_in_memory_sscm)
                 _ad_typing._is_in_memory = _is_in_memory_sscm  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn_hook_failure("anndata.typing", exc)
 
     if _sub_disp is not None and hasattr(_sub_disp, "registry") and SSCMMatrix not in _sub_disp.registry:
 
@@ -612,8 +631,13 @@ def register_anndata() -> bool:
                     return _am_setitem_sscm
 
                 _am_cls.__setitem__ = _make_am_setitem(_orig_setitem)  # type: ignore[method-assign]
-    except Exception:
-        pass
+        if not _am_targets:
+            _warn_hook_failure(
+                "anndata.layers.__setitem__",
+                AttributeError("No AlignedMapping class with __setitem__ found in anndata._core.aligned_mapping"),
+            )
+    except Exception as exc:
+        _warn_hook_failure("anndata.layers.__setitem__", exc)
 
     orig_x_prop = AnnData.__dict__.get("X")
     if (
@@ -967,8 +991,8 @@ def register_scanpy() -> bool:
                 return (x_scaled, mean, std) if return_mean_std else x_scaled
 
             _mark_owned(_scale_sscm)
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn_hook_failure("scanpy.pp.scale", exc)
 
     try:
         from scanpy.metrics._common import _resolve_vals
@@ -1040,8 +1064,8 @@ def register_scanpy() -> bool:
                         return _csr_morans_i_sscm
 
                     _sc_morans_i.register(_csr_cls)(_make_csr_morans_wrapper(orig_csr_moran))
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn_hook_failure("scanpy.metrics.morans_i", exc)
 
     if not has_native_sc:
         try:
@@ -1162,8 +1186,8 @@ def register_scanpy() -> bool:
                 _sc_pca_mod.pca = _pca_sscm_wrapper
                 _sc.pp.pca = _pca_sscm_wrapper
                 _sc.tl.pca = _pca_sscm_wrapper
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn_hook_failure("scanpy.pp.pca", exc)
 
         try:
             from scanpy.tools._rank_genes_groups import _RankGenes
@@ -1363,8 +1387,8 @@ def register_scanpy() -> bool:
                 _wilcoxon_sscm._sscm_wrapped = True  # type: ignore[attr-defined]
                 _mark_owned(_wilcoxon_sscm)
                 _RankGenes.wilcoxon = _wilcoxon_sscm  # type: ignore[method-assign]
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn_hook_failure("scanpy.tl.rank_genes_groups", exc)
 
     _REGISTERED.add("scanpy")
     return True
@@ -1584,8 +1608,8 @@ def register_squidpy() -> bool:
 
         if hasattr(_sq_ac_mod, "spatial_autocorr"):
             _sq_ac_mod.spatial_autocorr = _spatial_autocorr_sscm
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn_hook_failure("squidpy.gr._autocorr.spatial_autocorr", exc)
 
     _REGISTERED.add("squidpy")
     return True

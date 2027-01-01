@@ -19,7 +19,14 @@ import scipy.sparse as sp
 
 import sscm
 import sscm_scverse
-from sscm_scverse._bridge import _WARNED_VERSIONS, _check_version_band, _has_native_dispatch
+from sscm_scverse._bridge import (
+    _HOOK_FAILURES,
+    _WARNED_HOOKS,
+    _WARNED_VERSIONS,
+    _check_version_band,
+    _has_native_dispatch,
+    _warn_hook_failure,
+)
 
 
 def test_exports_and_zero_private_sscm_accesses_ast() -> None:
@@ -67,28 +74,71 @@ def test_exports_and_zero_private_sscm_accesses_ast() -> None:
 
 
 def test_version_band_one_time_runtime_warning() -> None:
-    _WARNED_VERSIONS.clear()
-    fake_ad = types.ModuleType("anndata")
-    fake_ad.__version__ = "0.99.0"  # type: ignore[attr-defined]
-    fake_ad.__file__ = "/fake/anndata/__init__.py"
+    saved = set(_WARNED_VERSIONS)
+    try:
+        _WARNED_VERSIONS.clear()
+        fake_ad = types.ModuleType("anndata")
+        fake_ad.__version__ = "0.99.0"  # type: ignore[attr-defined]
+        fake_ad.__file__ = "/fake/anndata/__init__.py"
 
-    with pytest.warns(RuntimeWarning, match="newer than the tested version band"):
-        _check_version_band("anndata", fake_ad)
+        with pytest.warns(RuntimeWarning, match="newer than the tested version band"):
+            _check_version_band("anndata", fake_ad)
 
-    # Second call for the same version must NOT re-emit the warning
-    with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
-        _check_version_band("anndata", fake_ad)
-    assert len(rec) == 0
+        # Second call for the same version must NOT re-emit the warning
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            _check_version_band("anndata", fake_ad)
+        assert len(rec) == 0
 
-    # Within-band version emits zero warnings
-    in_band_sc = types.ModuleType("scanpy")
-    in_band_sc.__version__ = "1.11.2"  # type: ignore[attr-defined]
-    in_band_sc.__file__ = "/fake/scanpy/__init__.py"
-    with warnings.catch_warnings(record=True) as rec2:
-        warnings.simplefilter("always")
-        _check_version_band("scanpy", in_band_sc)
-    assert len(rec2) == 0
+        # Within-band version emits zero warnings
+        in_band_sc = types.ModuleType("scanpy")
+        in_band_sc.__version__ = "1.11.2"  # type: ignore[attr-defined]
+        in_band_sc.__file__ = "/fake/scanpy/__init__.py"
+        with warnings.catch_warnings(record=True) as rec2:
+            warnings.simplefilter("always")
+            _check_version_band("scanpy", in_band_sc)
+        assert len(rec2) == 0
+    finally:
+        _WARNED_VERSIONS.clear()
+        _WARNED_VERSIONS.update(saved)
+
+
+def test_hook_failure_emits_one_time_runtime_warning_and_live_hooks_are_clean() -> None:
+    """Ensure sub-hook binding errors emit a one-time `RuntimeWarning`, and verify live Scverse hooks bound cleanly."""
+    pytest.importorskip("anndata")
+    pytest.importorskip("fast_array_utils")
+    pytest.importorskip("scanpy")
+
+    with warnings.catch_warnings(record=True) as live_warns:
+        warnings.simplefilter("always", RuntimeWarning)
+        status = sscm_scverse.enable()
+        _check_version_band("anndata")
+        _check_version_band("fast_array_utils")
+        _check_version_band("scanpy")
+
+    assert status["anndata"] is True
+    assert status["fast_array_utils"] is True
+    assert status["scanpy"] is True
+    assert _HOOK_FAILURES == {}, f"Unexpected sub-hook registration failures: {_HOOK_FAILURES}"
+    runtime_msgs = [str(w.message) for w in live_warns if issubclass(w.category, RuntimeWarning)]
+    assert runtime_msgs == [], f"Unexpected RuntimeWarnings on installed Scverse stack: {runtime_msgs}"
+
+    saved_hooks = set(_WARNED_HOOKS)
+    saved_failures = dict(_HOOK_FAILURES)
+    try:
+        with pytest.warns(RuntimeWarning, match=r"failed to bind sub-hook 'synthetic\.hook'"):
+            _warn_hook_failure("synthetic.hook", AttributeError("missing_symbol"))
+        assert _HOOK_FAILURES["synthetic.hook"] == "AttributeError: missing_symbol"
+
+        with warnings.catch_warnings(record=True) as repeat_warns:
+            warnings.simplefilter("always")
+            _warn_hook_failure("synthetic.hook", AttributeError("missing_symbol"))
+        assert len(repeat_warns) == 0
+    finally:
+        _WARNED_HOOKS.clear()
+        _WARNED_HOOKS.update(saved_hooks)
+        _HOOK_FAILURES.clear()
+        _HOOK_FAILURES.update(saved_failures)
 
 
 def test_native_upstream_dispatch_is_noop() -> None:

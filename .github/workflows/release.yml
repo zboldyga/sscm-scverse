@@ -25,8 +25,13 @@ jobs:
           twine check dist/*
 
       - name: Install built wheel and run pytest
+        shell: bash
         run: |
-          python -m pip install dist/*.whl ".[test]"
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m pip install "${wheels[0]}[test]"
+          python -c "import sscm_scverse; print(sscm_scverse.__version__, sscm_scverse.__file__)"
           python -m pytest -q tests
 
       - name: Upload distribution artifacts

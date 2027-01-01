@@ -11,6 +11,7 @@ hook acts as a benign no-op so upstream implementations take precedence cleanly.
 from __future__ import annotations
 
 import importlib.metadata
+import inspect
 import math
 import re
 import sys
@@ -31,9 +32,9 @@ from sscm import SSCMMatrix
 from sscm.io import ENCODING_TYPE, ENCODING_VERSION, read_elem, read_rows, write_elem
 
 TESTED_VERSION_BANDS: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {
-    "anndata": ((0, 11), (0, 14)),
+    "anndata": ((0, 11), (0, 15)),
     "fast_array_utils": ((1, 2), (2, 0)),
-    "scanpy": ((1, 10), (1, 14)),
+    "scanpy": ((1, 10), (1, 15)),
     "squidpy": ((1, 4), (2, 0)),
 }
 
@@ -901,7 +902,71 @@ def register_scanpy() -> bool:
             _mark_owned(_clip_sscm)
 
         if SSCMMatrix not in _sc_scale.registry:
-            _sc_scale.register(SSCMMatrix)(_sc_scale.dispatch(np.ndarray))
+
+            @_sc_scale.register(SSCMMatrix)
+            def _scale_sscm(
+                x: SSCMMatrix,
+                *,
+                zero_center: Any = True,
+                max_value: float | None = None,
+                copy: bool = False,
+                return_mean_std: bool = False,
+                mask: np.ndarray | None = None,
+                mask_obs: np.ndarray | None = None,
+                **kwargs: Any,
+            ):
+                del kwargs
+                if type(zero_center).__name__ == "Default":
+                    zc_cfg = getattr(getattr(getattr(_sc.settings, "preset", None), "scale", None), "zero_center", True)
+                    if zc_cfg is None:
+                        raise TypeError("scale() missing 1 required keyword argument: 'zero_center'")
+                    zc = bool(zc_cfg)
+                else:
+                    zc = bool(zero_center)
+
+                eff_mask = mask if mask is not None else mask_obs
+                if eff_mask is not None:
+                    m_bool = np.asarray(eff_mask, dtype=np.bool_)
+                    if not bool(m_bool.all()):
+                        arr = x.toarray()
+                        if np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_:
+                            arr = arr.astype(np.float64)
+                        else:
+                            arr = arr.copy()
+                        mean, var = x[m_bool].mean_var(axis=0, correction=1)
+                        std = np.sqrt(var)
+                        std[std == 0] = 1.0
+                        sub = arr[m_bool]
+                        if zc:
+                            sub = sub - mean
+                        sub = sub / std
+                        if max_value is not None:
+                            sub = _sc_clip_arr(sub, max_value=max_value, zero_center=zc)
+                        arr[m_bool] = sub
+                        return (arr, mean, std) if return_mean_std else arr
+
+                x_work = x.shallow_copy() if copy else x
+                if np.issubdtype(x_work.dtype, np.integer) or x_work.dtype == np.bool_:
+                    x_work = x_work.astype(np.float64)
+
+                mean, var = x_work.mean_var(axis=0, correction=1)
+                std = np.sqrt(var)
+                std[std == 0] = 1.0
+
+                if zc:
+                    x_scaled: Any = (x_work - mean) / std
+                elif not copy and max_value is None:
+                    x_work /= std[None, :]
+                    x_scaled = x_work
+                else:
+                    x_scaled = x_work / std[None, :]
+
+                if max_value is not None:
+                    x_scaled = _sc_clip(x_scaled, max_value=max_value, zero_center=zc)
+
+                return (x_scaled, mean, std) if return_mean_std else x_scaled
+
+            _mark_owned(_scale_sscm)
     except Exception:
         pass
 
@@ -1104,13 +1169,17 @@ def register_scanpy() -> bool:
             from scanpy.tools._rank_genes_groups import _RankGenes
 
             orig_basic = getattr(_RankGenes, "_basic_stats", None)
-            if orig_basic is not None and not getattr(orig_basic, "_sscm_wrapped", False):
+            if (
+                orig_basic is not None
+                and not getattr(orig_basic, "_sscm_wrapped", False)
+                and "exponentiate_values" not in inspect.signature(orig_basic).parameters
+            ):
                 from fast_array_utils.stats import mean_var as _fau_mean_var
 
                 @wraps(orig_basic)
-                def _basic_stats_sscm(self: Any) -> None:
-                    if not isinstance(self.X, SSCMMatrix):
-                        return orig_basic(self)
+                def _basic_stats_sscm(self: Any, *args: Any, **kwargs: Any) -> None:
+                    if not isinstance(self.X, SSCMMatrix) or args or kwargs:
+                        return orig_basic(self, *args, **kwargs)
                     n_genes = self.X.shape[1]
                     n_groups = self.groups_masks_obs.shape[0]
                     self.means = np.zeros((n_groups, n_genes))
@@ -1152,25 +1221,83 @@ def register_scanpy() -> bool:
 
             orig_wcx = getattr(_RankGenes, "wilcoxon", None)
             if orig_wcx is not None and not getattr(orig_wcx, "_sscm_wrapped", False):
+                from scanpy.tools._rank_genes_groups import _tiecorrect as _sc_tiecorrect, rankdata as _sc_rankdata
 
                 @wraps(orig_wcx)
                 def _wilcoxon_sscm(self: Any, *, tie_correct: bool):
                     if not isinstance(self.X, SSCMMatrix):
                         yield from orig_wcx(self, tie_correct=tie_correct)
                         return
+                    from scipy import stats
+
+                    if self.means is None:
+                        self._basic_stats()
+
                     try:
                         from sscm_methods import wilcoxon as _sscm_wilcoxon
                     except ImportError:
-                        orig_x = self.X
-                        self.X = orig_x.toarray() if orig_x.has_offset else orig_x.tocsr()
-                        try:
-                            yield from orig_wcx(self, tie_correct=tie_correct)
-                        finally:
-                            self.X = orig_x
+                        orig_x: SSCMMatrix = self.X
+                        n_genes = orig_x.shape[1]
+                        elem_b = max(int(orig_x.dtype.itemsize), 4)
+                        c_budget = _chunk_bytes(80 << 20)
+                        if self.ireference is not None:
+                            scores = np.zeros(n_genes, dtype=np.float64)
+                            tc_coef: np.ndarray | float = np.zeros(n_genes, dtype=np.float64) if tie_correct else 1.0
+                            mask_obs_rest = self.groups_masks_obs[self.ireference]
+                            m_active = int(np.count_nonzero(mask_obs_rest))
+                            x_rest = orig_x[mask_obs_rest]
+                            for group_index, mask_obs in enumerate(self.groups_masks_obs):
+                                if group_index == self.ireference:
+                                    continue
+                                n_active = int(np.count_nonzero(mask_obs))
+                                n_pair = max(n_active + m_active, 1)
+                                max_chunk = max(1, min(10_000_000 // n_pair, c_budget // (2 * n_pair * elem_b)))
+                                x_grp = orig_x[mask_obs]
+                                for left in range(0, n_genes, max_chunk):
+                                    right = min(left + max_chunk, n_genes)
+                                    pair_blk = np.vstack(
+                                        (x_grp[:, left:right].toarray(), x_rest[:, left:right].toarray())
+                                    )
+                                    ranks = _sc_rankdata(pair_blk)
+                                    scores[left:right] = ranks[0:n_active, :].sum(axis=0)
+                                    if tie_correct and isinstance(tc_coef, np.ndarray):
+                                        tc_coef[left:right] = _sc_tiecorrect(ranks)
+                                std_dev = np.sqrt(
+                                    tc_coef * n_active * m_active * (n_active + m_active + 1) / 12.0
+                                )
+                                with np.errstate(divide="ignore", invalid="ignore"):
+                                    z_grp = (scores - (n_active * ((n_active + m_active + 1) / 2.0))) / std_dev
+                                z_grp[np.isnan(z_grp)] = 0.0
+                                pvals = 2.0 * stats.distributions.norm.sf(np.abs(z_grp))
+                                yield group_index, z_grp, pvals
+                        else:
+                            n_groups = self.groups_masks_obs.shape[0]
+                            scores_all = np.zeros((n_groups, n_genes), dtype=np.float64)
+                            n_cells = orig_x.shape[0]
+                            tc_all = np.zeros((n_groups, n_genes), dtype=np.float64) if tie_correct else None
+                            max_chunk = max(
+                                1, min(10_000_000 // max(n_cells, 1), c_budget // max(n_cells * elem_b, 1))
+                            )
+                            for left in range(0, n_genes, max_chunk):
+                                right = min(left + max_chunk, n_genes)
+                                ranks = _sc_rankdata(orig_x[:, left:right].toarray())
+                                if tc_all is not None:
+                                    tc_all[:, left:right] = _sc_tiecorrect(ranks)
+                                for group_index, mask_obs in enumerate(self.groups_masks_obs):
+                                    scores_all[group_index, left:right] = ranks[mask_obs, :].sum(axis=0)
+                            for group_index, mask_obs in enumerate(self.groups_masks_obs):
+                                n_active = int(np.count_nonzero(mask_obs))
+                                coef = tc_all[group_index] if tc_all is not None else 1.0
+                                std_dev = np.sqrt(coef * n_active * (n_cells - n_active) * (n_cells + 1) / 12.0)
+                                with np.errstate(divide="ignore", invalid="ignore"):
+                                    scores_all[group_index, :] = (
+                                        scores_all[group_index, :] - (n_active * (n_cells + 1) / 2.0)
+                                    ) / std_dev
+                                scores_all[group_index, np.isnan(scores_all[group_index])] = 0.0
+                                pvals = 2.0 * stats.distributions.norm.sf(np.abs(scores_all[group_index, :]))
+                                yield group_index, scores_all[group_index], pvals
                         return
-                    from scipy import stats
 
-                    self._basic_stats()
                     x_mat: SSCMMatrix = self.X.copy() if self.X.is_transposed else self.X
                     masks = np.asarray(self.groups_masks_obs, dtype=np.bool_)
                     n_groups, n_obs = masks.shape
